@@ -63,6 +63,8 @@ class FaultReplayReport:
     stale_grad_blocked: bool
     retraction_exact_match: bool
     rollback_epoch_bumped: bool
+    incremental_retraction_consistent: bool
+    post_rollback_retraction_fenced: bool
     all_passed: bool
     details: dict[str, Any] = field(default_factory=dict)
 

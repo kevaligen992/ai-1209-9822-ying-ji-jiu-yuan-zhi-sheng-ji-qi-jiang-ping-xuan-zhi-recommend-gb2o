@@ -69,6 +69,7 @@ class RetractionReceipt:
     remaining_active_count: int
     new_state_digest: str
     idempotent_replay: bool
+    fenced: bool = False
 
 
 @dataclass(frozen=True)

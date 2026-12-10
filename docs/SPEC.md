@@ -24,7 +24,7 @@
 All writes execute inside explicit `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA foreign_keys=ON`.
 
 - **`airfield_versions`**: `version_id` (PK), `policy_epoch`, `wave_index`, `weights_json`, `bias`, `state_digest`, `is_active`, `rolled_back_from`, `created_at_s`.
-- **`sortie_commits`**: `commit_key` (PK), `version_id` (FK), `policy_epoch`, `payload_digest`, `sector_count`, `active_site_count`, `retracted_count`, `grad_micro_json`, `fold_state_json`, `status`, `created_at_s`.
+- **`sortie_commits`**: `commit_key` (PK), `version_id` (FK), `policy_epoch`, `payload_digest`, `sector_count`, `active_site_count`, `retracted_count`, `grad_micro_json`, `fold_state_json`, `status` (`COMMITTED` / `RETRACTED` / `FENCED`), `source_commit_key` (NULL for wave commits; the originating wave for retraction rows), `created_at_s`. An index on `(source_commit_key, status, version_id)` keeps per-retraction chain lookups independent of ledger size. Databases created before `source_commit_key` existed are migrated and backfilled from `payload_digest` on open.
 - **`hazard_holds`**: `hold_id` (PK), `commit_key` (FK), `site_id`, `sector_id`, `reason`, `risk_score`, `policy_epoch`, `created_at_s`.
 
 ## 3. HTTP API Contract
@@ -62,7 +62,10 @@ Restores historical weights/bias, bumps `policy_epoch`, and returns `200 OK` wit
 
 ### `POST /api/v1/helipad/retract`
 Request JSON: `{"retract_commit_key": "ret-1", "source_commit_key": "sortie-wave-101", "site_ids": ["LZ-ALPHA-02"]}`.
-Subtracts specified sites in exact `1e9` micro-units and returns `200 OK` with `remaining_active_count` and `new_state_digest`.
+Subtracts specified sites in exact `1e9` micro-units from the latest applied fold state of the source wave's retraction chain, so consecutive partial withdrawals produce exactly the same state digest, weights, and ranking as a single one-shot removal (and as the sites never having been ingested). Already-committed waves and their gradient updates are never rewritten. Returns `200 OK` with `remaining_active_count`, `new_state_digest`, and `fenced`.
+
+- **Idempotent retry**: Replaying the same `retract_commit_key` with the same payload returns the stored receipt (`idempotent_replay: true`) without creating new versions or commit rows, including after a process restart on the same WAL database.
+- **Post-rollback fencing**: If the source wave's `policy_epoch` is stale (a rollback has since bumped the active epoch), the retraction is recorded as a `FENCED` evidence row and the response carries `fenced: true`, `retracted_count: 0`, `remaining_active_count: 0`, and the unchanged active `new_state_digest`; no new version is created and the rollback-restored ranking stays as-is. The fenced evidence row is preserved and replays idempotently.
 
 ## 4. CLI Contract (`python3 -m heli_pad_selector.cli`)
 

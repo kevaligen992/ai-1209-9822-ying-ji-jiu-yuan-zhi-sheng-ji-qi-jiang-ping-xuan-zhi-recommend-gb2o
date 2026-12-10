@@ -36,6 +36,8 @@ class TestPadRankVerifier(unittest.TestCase):
         self.assertTrue(faults.stale_gate_blocked)
         self.assertTrue(faults.stale_fold_blocked)
         self.assertTrue(faults.stale_grad_blocked)
+        self.assertTrue(faults.incremental_retraction_consistent)
+        self.assertTrue(faults.post_rollback_retraction_fenced)
 
     def test_linear_memory_baseline_probe(self) -> None:
         mem = self.verifier.probe_linear_memory(small_n=60, large_n=120, max_growth_ratio=3.5)

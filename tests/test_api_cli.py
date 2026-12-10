@@ -125,6 +125,77 @@ class TestApiAndCli(unittest.TestCase):
         st_400, _ = self.router.dispatch("POST", "/api/v1/helipad/commit", {"commit_key": "bad"})
         self.assertEqual(st_400, 400)
 
+    def test_late_retract_after_rollback_is_fenced_and_preserves_ranking(self) -> None:
+        st, body = self.router.dispatch("POST", "/api/v1/helipad/commit", _sample_commit_body())
+        self.assertEqual(st, 200)
+        st_rb, rb_body = self.router.dispatch("POST", "/api/v1/helipad/rollback", {"target_version_id": 1})
+        self.assertEqual(st_rb, 200)
+        restored_digest = rb_body["state_digest"]
+
+        st_late, late = self.router.dispatch(
+            "POST",
+            "/api/v1/helipad/retract",
+            {
+                "retract_commit_key": "ret-late-old-wave",
+                "source_commit_key": "api-wave-1",
+                "site_ids": ["LZ-API-02"],
+            },
+        )
+        self.assertEqual(st_late, 200)
+        self.assertTrue(late["fenced"])
+        self.assertFalse(late["idempotent_replay"])
+        self.assertEqual(late["new_state_digest"], restored_digest)
+        self.assertEqual(late["version_id"], rb_body["new_version_id"])
+
+        st_replay, replay = self.router.dispatch(
+            "POST",
+            "/api/v1/helipad/retract",
+            {
+                "retract_commit_key": "ret-late-old-wave",
+                "source_commit_key": "api-wave-1",
+                "site_ids": ["LZ-API-02"],
+            },
+        )
+        self.assertEqual(st_replay, 200)
+        self.assertTrue(replay["fenced"])
+        self.assertTrue(replay["idempotent_replay"])
+
+        st_v, versions = self.router.dispatch("GET", "/api/v1/helipad/versions?limit=20")
+        self.assertEqual(st_v, 200)
+        self.assertEqual(versions["active_version_id"], rb_body["new_version_id"])
+        active = [v for v in versions["versions"] if v["is_active"]][0]
+        self.assertEqual(active["state_digest"], restored_digest)
+
+    def test_consecutive_retracts_via_api_match_one_shot(self) -> None:
+        st, body = self.router.dispatch("POST", "/api/v1/helipad/commit", _sample_commit_body())
+        self.assertEqual(st, 200)
+        st_r1, r1 = self.router.dispatch(
+            "POST", "/api/v1/helipad/retract",
+            {"retract_commit_key": "ret-seq-1", "source_commit_key": "api-wave-1", "site_ids": ["LZ-API-01"]},
+        )
+        self.assertEqual(st_r1, 200)
+        self.assertFalse(r1["fenced"])
+        st_r2, r2 = self.router.dispatch(
+            "POST", "/api/v1/helipad/retract",
+            {"retract_commit_key": "ret-seq-2", "source_commit_key": "api-wave-1", "site_ids": ["LZ-API-02"]},
+        )
+        self.assertEqual(st_r2, 200)
+        self.assertEqual((r2["retracted_count"], r2["remaining_active_count"]), (2, 0))
+
+        pipeline_b = HeliPadSelectionPipeline(db_path=":memory:")
+        try:
+            router_b = HeliPadHttpRouter(pipeline_b)
+            router_b.dispatch("POST", "/api/v1/helipad/commit", _sample_commit_body())
+            st_one, one_shot = router_b.dispatch(
+                "POST", "/api/v1/helipad/retract",
+                {"retract_commit_key": "ret-once", "source_commit_key": "api-wave-1",
+                 "site_ids": ["LZ-API-01", "LZ-API-02"]},
+            )
+            self.assertEqual(st_one, 200)
+            self.assertEqual(r2["new_state_digest"], one_shot["new_state_digest"])
+        finally:
+            pipeline_b.close()
+
     def test_ephemeral_port_http_smoke(self) -> None:
         server = create_http_server("127.0.0.1", 0, self.pipeline)
         port = server.server_address[1]

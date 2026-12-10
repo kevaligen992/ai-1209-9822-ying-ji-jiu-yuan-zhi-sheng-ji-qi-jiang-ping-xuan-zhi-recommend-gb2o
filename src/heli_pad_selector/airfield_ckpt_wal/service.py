@@ -31,7 +31,8 @@ SCHEMA_SQL = (
     "commit_key TEXT PRIMARY KEY, version_id INTEGER NOT NULL, policy_epoch INTEGER NOT NULL, "
     "payload_digest TEXT NOT NULL, sector_count INTEGER NOT NULL, active_site_count INTEGER NOT NULL, "
     "retracted_count INTEGER NOT NULL, grad_micro_json TEXT NOT NULL, fold_state_json TEXT NOT NULL, "
-    "status TEXT NOT NULL, created_at_s INTEGER NOT NULL, FOREIGN KEY (version_id) REFERENCES airfield_versions(version_id));"
+    "status TEXT NOT NULL, source_commit_key TEXT, created_at_s INTEGER NOT NULL, "
+    "FOREIGN KEY (version_id) REFERENCES airfield_versions(version_id));"
     "CREATE TABLE IF NOT EXISTS hazard_holds ("
     "hold_id INTEGER PRIMARY KEY AUTOINCREMENT, commit_key TEXT NOT NULL, site_id TEXT NOT NULL, "
     "sector_id TEXT NOT NULL, reason TEXT NOT NULL, risk_score REAL NOT NULL, policy_epoch INTEGER NOT NULL, "
@@ -40,9 +41,16 @@ SCHEMA_SQL = (
 
 _INSERT_COMMIT_SQL = (
     "INSERT INTO sortie_commits (commit_key, version_id, policy_epoch, payload_digest, sector_count, "
-    "active_site_count, retracted_count, grad_micro_json, fold_state_json, status, created_at_s) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "active_site_count, retracted_count, grad_micro_json, fold_state_json, status, source_commit_key, created_at_s) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
+
+# Commit row statuses recorded in sortie_commits.
+STATUS_COMMITTED = "COMMITTED"
+STATUS_RETRACTED = "RETRACTED"
+# Late retraction that arrived after a rollback bumped the policy epoch: the evidence
+# row is persisted for audit, but the rollback-restored active ranking is left untouched.
+STATUS_FENCED = "FENCED"
 
 
 class AirfieldCheckpointLedger:
@@ -69,6 +77,7 @@ class AirfieldCheckpointLedger:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema_unlocked()
             if self._conn.execute("SELECT COUNT(*) AS cnt FROM airfield_versions").fetchone()["cnt"] == 0:
                 init_snap = RankingModelSnapshot.initial(policy_epoch=1)
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -79,6 +88,40 @@ class AirfieldCheckpointLedger:
                     self._conn.execute("ROLLBACK")
                     raise
             return str(mode_row[0]).lower() if mode_row else "unknown"
+
+    def _migrate_schema_unlocked(self) -> None:
+        """Backfill source_commit_key on databases created before the column existed."""
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(sortie_commits)").fetchall()
+        }
+        needs_column = "source_commit_key" not in columns
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if needs_column:
+                self._conn.execute("ALTER TABLE sortie_commits ADD COLUMN source_commit_key TEXT")
+                rows = self._conn.execute(
+                    "SELECT commit_key, payload_digest FROM sortie_commits WHERE status = ?",
+                    (STATUS_RETRACTED,),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        source = json.loads(str(row["payload_digest"])).get("source")
+                    except (ValueError, AttributeError):
+                        source = None
+                    if source:
+                        self._conn.execute(
+                            "UPDATE sortie_commits SET source_commit_key = ? WHERE commit_key = ?",
+                            (str(source), str(row["commit_key"])),
+                        )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sortie_commits_source "
+                "ON sortie_commits (source_commit_key, status, version_id)"
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def _insert_version(
         self, snap: RankingModelSnapshot, state_digest: str, rolled_back_from: int | None, now_s: int
@@ -136,6 +179,15 @@ class AirfieldCheckpointLedger:
                 rows = self._conn.execute("SELECT * FROM hazard_holds ORDER BY hold_id ASC").fetchall()
             return tuple(dict(row) for row in rows)
 
+    def get_commit_record(self, commit_key: str) -> dict[str, Any] | None:
+        """Fetch the persisted commit/retraction evidence row for commit_key, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sortie_commits WHERE commit_key = ?",
+                (commit_key,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
     def commit_wave(
         self,
         commit_key: str,
@@ -182,7 +234,8 @@ class AirfieldCheckpointLedger:
                     (
                         commit_key, new_ver_id, snap.policy_epoch, payload_digest,
                         len(fold_state.sector_weight_micro), fold_state.active_count, len(fold_state.retracted_keys),
-                        grad_json, json.dumps(folder.serialize_state(fold_state), sort_keys=True), "COMMITTED", now_s,
+                        grad_json, json.dumps(folder.serialize_state(fold_state), sort_keys=True),
+                        STATUS_COMMITTED, None, now_s,
                     ),
                 )
                 for hold in holds:
@@ -195,6 +248,26 @@ class AirfieldCheckpointLedger:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def _chain_base_fold_state_unlocked(
+        self, source_row: sqlite3.Row, folder: SectorShardFolder
+    ) -> SectorAccumulatorState:
+        """Return the latest applied fold state for the source commit's retraction chain.
+
+        Consecutive retractions against the same source wave must subtract from the
+        most recent applied retraction state, so incremental withdrawal matches a
+        single one-shot removal. Only applied (RETRACTED) rows extend the chain;
+        FENCED evidence rows never do. The lookup uses the
+        idx_sortie_commits_source index, keeping per-retraction cost independent of
+        ledger size.
+        """
+        head = self._conn.execute(
+            "SELECT fold_state_json FROM sortie_commits "
+            "WHERE source_commit_key = ? AND status = ? ORDER BY version_id DESC LIMIT 1",
+            (str(source_row["commit_key"]), STATUS_RETRACTED),
+        ).fetchone()
+        base_json = str(head["fold_state_json"]) if head is not None else str(source_row["fold_state_json"])
+        return folder.deserialize_state(json.loads(base_json))
 
     def retract_from_commit(
         self,
@@ -212,13 +285,18 @@ class AirfieldCheckpointLedger:
             try:
                 existing = self._conn.execute("SELECT * FROM sortie_commits WHERE commit_key = ?", (retract_commit_key,)).fetchone()
                 if existing is not None:
+                    # Idempotent replay: O(1) primary-key lookup, no fold-state
+                    # deserialization and no new version rows, so restarted batches
+                    # of duplicate retractions do not grow time or memory.
                     if str(existing["payload_digest"]) != retract_digest:
                         raise IdempotencyConflictError(f"retract_commit_key '{retract_commit_key}' payload mismatch")
                     digest = self._version_digest_unlocked(int(existing["version_id"]))
+                    fenced = str(existing["status"]) == STATUS_FENCED
                     self._conn.execute("COMMIT")
                     return RetractionReceipt(
                         retract_commit_key, source_commit_key, int(existing["version_id"]), int(existing["policy_epoch"]),
-                        int(existing["retracted_count"]), int(existing["active_site_count"]), digest, True,
+                        0 if fenced else int(existing["retracted_count"]),
+                        0 if fenced else int(existing["active_site_count"]), digest, True, fenced,
                     )
 
                 active = self._active_row_unlocked()
@@ -228,20 +306,42 @@ class AirfieldCheckpointLedger:
                 if src is None:
                     raise CheckpointLedgerError(f"Unknown source_commit_key '{source_commit_key}'")
 
-                retracted = folder.retract_sites(folder.deserialize_state(json.loads(src["fold_state_json"])), site_ids)
+                base_state = self._chain_base_fold_state_unlocked(src, folder)
+                retracted = folder.retract_sites(base_state, site_ids)
+
+                if int(src["policy_epoch"]) < active.policy_epoch:
+                    # Stale-wave retraction arriving after a rollback bumped the
+                    # policy epoch: persist the evidence row but leave the
+                    # rollback-restored active ranking untouched and add no version.
+                    self._conn.execute(
+                        _INSERT_COMMIT_SQL,
+                        (
+                            retract_commit_key, active.version_id, active.policy_epoch, retract_digest,
+                            len(retracted.sector_weight_micro), retracted.active_count, len(retracted.retracted_keys),
+                            "{}", json.dumps(folder.serialize_state(retracted), sort_keys=True),
+                            STATUS_FENCED, source_commit_key, now_s,
+                        ),
+                    )
+                    self._conn.execute("COMMIT")
+                    return RetractionReceipt(
+                        retract_commit_key, source_commit_key, active.version_id, active.policy_epoch,
+                        0, 0, active.state_digest, False, True,
+                    )
+
                 new_ver_id = self._insert_version(active.to_snapshot(), retracted.state_digest, None, now_s)
                 self._conn.execute(
                     _INSERT_COMMIT_SQL,
                     (
                         retract_commit_key, new_ver_id, active.policy_epoch, retract_digest,
                         len(retracted.sector_weight_micro), retracted.active_count, len(retracted.retracted_keys),
-                        "{}", json.dumps(folder.serialize_state(retracted), sort_keys=True), "RETRACTED", now_s,
+                        "{}", json.dumps(folder.serialize_state(retracted), sort_keys=True),
+                        STATUS_RETRACTED, source_commit_key, now_s,
                     ),
                 )
                 self._conn.execute("COMMIT")
                 return RetractionReceipt(
                     retract_commit_key, source_commit_key, new_ver_id, active.policy_epoch,
-                    len(retracted.retracted_keys), retracted.active_count, retracted.state_digest, False,
+                    len(retracted.retracted_keys), retracted.active_count, retracted.state_digest, False, False,
                 )
             except Exception:
                 self._conn.execute("ROLLBACK")

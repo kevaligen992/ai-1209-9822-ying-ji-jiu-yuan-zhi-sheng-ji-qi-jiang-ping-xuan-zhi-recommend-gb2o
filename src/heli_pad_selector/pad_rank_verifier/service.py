@@ -170,23 +170,74 @@ class PadRankVerifier:
             step_v2 = self._grad_acc.apply_accumulated_step(snap_v1, stale_acc)
             ledger.commit_wave("fault-replay-wave-1", snap_v1.version_id, step_v2, full_fold, gated.holds, site_slice.slice_digest, self._folder)
 
+            # Consecutive late retractions against the same wave must compose onto the
+            # latest chain state and match a single one-shot removal exactly.
+            site_x = active_recs[0].site_id
+            site_y = active_recs[1].site_id
+            ledger.retract_from_commit(
+                "fault-retract-x", "fault-replay-wave-1", ledger.get_active_version().version_id, [site_x], self._folder
+            )
+            ret_y = ledger.retract_from_commit(
+                "fault-retract-y", "fault-replay-wave-1", ledger.get_active_version().version_id, [site_y], self._folder
+            )
+            one_shot_fold = self._folder.retract_sites(full_fold, [site_x, site_y])
+            incremental_consistent = (
+                ret_y.new_state_digest == one_shot_fold.state_digest
+                and ret_y.remaining_active_count == one_shot_fold.active_count
+                and ret_y.retracted_count == len(one_shot_fold.retracted_keys)
+            )
+
             rb = ledger.rollback_to_version(snap_v1.version_id)
             epoch_bumped = rb.new_policy_epoch > snap_v1.policy_epoch
             gate.advance_policy_epoch(rb.new_policy_epoch)
+
+            # A late retraction from the pre-rollback wave must be fenced: the restored
+            # ranking and version counter stay untouched while the evidence persists.
+            restored_digest = ledger.get_active_version().state_digest
+            versions_before_late = len(ledger.list_versions())
+            site_z = active_recs[2].site_id
+            late = ledger.retract_from_commit(
+                "fault-retract-late", "fault-replay-wave-1", ledger.get_active_version().version_id, [site_z], self._folder
+            )
+            late_replay = ledger.retract_from_commit(
+                "fault-retract-late", "fault-replay-wave-1", ledger.get_active_version().version_id, [site_z], self._folder
+            )
+            late_evidence = ledger.get_commit_record("fault-retract-late")
+            post_rollback_fenced = (
+                late.fenced
+                and not late.idempotent_replay
+                and ledger.get_active_version().state_digest == restored_digest
+                and len(ledger.list_versions()) == versions_before_late
+                and late_replay.idempotent_replay
+                and late_replay.fenced
+                and len(ledger.list_versions()) == versions_before_late
+                and late_evidence is not None
+                and late_evidence["status"] == "FENCED"
+                and late_evidence["source_commit_key"] == "fault-replay-wave-1"
+            )
 
             stale_gate = self._expect_raises(StalePolicyEpochError, lambda: gate.evaluate_batch(normed, batch_policy_epoch=snap_v1.policy_epoch))
             stale_fold = self._expect_raises(SectorFoldError, lambda: self._folder.fold_records(gated.gated_records, rb.snapshot.weights, rb.snapshot.bias, rb.new_policy_epoch))
             stale_grad = self._expect_raises(GradientFenceError, lambda: self._grad_acc.apply_accumulated_step(rb.snapshot, stale_acc))
 
-            all_ok = all((retraction_exact, epoch_bumped, stale_gate, stale_fold, stale_grad))
+            all_ok = all((
+                retraction_exact, epoch_bumped, stale_gate, stale_fold, stale_grad,
+                incremental_consistent, post_rollback_fenced,
+            ))
             return FaultReplayReport(
-                stale_gate, stale_fold, stale_grad, retraction_exact, epoch_bumped, all_ok,
+                stale_gate, stale_fold, stale_grad, retraction_exact, epoch_bumped,
+                incremental_consistent, post_rollback_fenced, all_ok,
                 {
                     "retracted_site_id": target_retract.site_id,
                     "retracted_digest": retracted_fold.state_digest,
                     "clean_digest": clean_fold.state_digest,
                     "rolled_back_version_id": rb.new_version_id,
                     "new_policy_epoch": rb.new_policy_epoch,
+                    "incremental_pair_site_ids": [site_x, site_y],
+                    "incremental_digest": ret_y.new_state_digest,
+                    "one_shot_digest": one_shot_fold.state_digest,
+                    "fenced_late_site_id": site_z,
+                    "restored_digest_after_late_retract": ledger.get_active_version().state_digest,
                 },
             )
         finally:

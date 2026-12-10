@@ -52,10 +52,14 @@ Both `wind_slope_norm` and `rotor_hazard_gate` perform exponential normalization
 ### 3.4 Exact `1e9` Micro-Unit Commutative Sector Folding & Retraction
 `SectorShardFolder` scores active sites and accumulates weighted scores and weighted feature sums in `1e9` integer micro-units (`MICRO_SCALE = 1_000_000_000`). Because integer addition is exact, folding single records, micro-batches, shuffled lists, or per-sector shards produces identical integer totals and identical SHA-256 active state digests. Late-site retraction subtracts invalidated sites exactly so the resulting state digest matches never having ingested those sites.
 
+Retractions against the same source wave form a chain: each new retraction subtracts from the latest applied (`RETRACTED`) fold state of that wave — located through an indexed `(source_commit_key, status, version_id)` lookup — rather than from the wave's original commit snapshot. Consequently, withdrawing sites one at a time yields bit-identical state digests, weights, and rankings to removing them all at once, and previously withdrawn sites never re-enter the ranking. Historical commit and retraction rows are append-only: retraction never rewrites already-dispatched waves, their gradients, or their weights.
+
 ### 3.5 Wave-Level Micro-Batch Gradient Clipping & Rollback Fencing
 `DispatchGradientAccumulator` accumulates per-site ranking gradients in `1e9` micro-units against a frozen `(version_id, policy_epoch)` snapshot and applies L2 norm clipping once at the wave boundary. Consequently, micro-batching never alters the clipped gradient direction or magnitude relative to full-batch updates.
 
 When `AirfieldCheckpointLedger.rollback_to_version` restores an earlier checkpoint inside a `BEGIN IMMEDIATE` SQLite WAL transaction, it monotonically increments `policy_epoch`. Downstream `RotorHazardGate`, `SectorShardFolder`, and `DispatchGradientAccumulator` reject any record or gradient accumulator bearing a superseded epoch, preventing stale writes from contaminating the rolled-back state.
+
+The same fence applies to late-arriving retractions: a withdrawal whose source wave carries a superseded `policy_epoch` is persisted as a `FENCED` evidence row (source, sites, and would-be fold state retained for audit) but creates no new version and leaves the rollback-restored active ranking untouched. Retraction idempotency is keyed by `retract_commit_key` in the WAL-persisted `sortie_commits` table, so replaying an already-applied withdrawal — including bulk replay after a process restart — is an O(1) primary-key read that adds no versions, deserializes no fold states, and does not grow elapsed time or peak memory.
 
 ## 4. Phase-2 Extension Opportunities
 

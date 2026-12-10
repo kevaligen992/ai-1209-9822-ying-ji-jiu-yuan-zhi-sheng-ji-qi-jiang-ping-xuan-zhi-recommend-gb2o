@@ -39,7 +39,7 @@ The codebase is organized as an acyclic seven-module pipeline under `src/heli_pa
 | `rotor_hazard_gate` | Wire-strike and brownout dust attenuation/quarantine gating, max-shifted exponential risk normalization, and monotonic safety-policy epoch fencing. |
 | `sector_shard_fold` | Exact `1e9` integer micro-unit commutative accumulator across rescue sectors guaranteeing order, partition, shard, and padding invariance plus exact late-site retraction. |
 | `dispatch_grad_acc` | Exact micro-batch site-ranking gradient accumulation, wave-level L2 norm clipping, sortie-wave step-size decay, and version/epoch fencing. |
-| `airfield_ckpt_wal` | SQLite WAL checkpoint ledger (`airfield_versions`, `sortie_commits`, `hazard_holds`) with `BEGIN IMMEDIATE` optimistic locking, idempotent commits, retraction, and rollback epoch bumps. |
+| `airfield_ckpt_wal` | SQLite WAL checkpoint ledger (`airfield_versions`, `sortie_commits`, `hazard_holds`) with `BEGIN IMMEDIATE` optimistic locking, idempotent commits, chained late-site retraction with post-rollback fencing, and rollback epoch bumps. |
 | `pad_rank_verifier` | Six-mode invariance parity harness (`single_item`, `micro_batch`, `full_batch`, `shuffled`, `multi_sector`, `padded_obstructed`), fault-replay verifier, and `tracemalloc` linear-memory probe. |
 
 Additional specifications are documented in [docs/DESIGN.md](docs/DESIGN.md) and [docs/SPEC.md](docs/SPEC.md).
@@ -53,7 +53,7 @@ Available HTTP endpoints exposed by `heli_pad_selector.http_api`:
 - `POST /api/v1/helipad/commit`: Submit a candidate landing-zone batch with idempotent `commit_key`, causal `cutoff_ts_s`, and optional `expected_version_id`.
 - `GET /api/v1/helipad/versions`: Inspect historical and active airfield versions alongside persisted `hazard_holds`.
 - `POST /api/v1/helipad/rollback`: Restore weights from a target historical version and bump `policy_epoch` to fence stale accumulators.
-- `POST /api/v1/helipad/retract`: Subtract late-invalidated landing zones from a committed sector fold state.
+- `POST /api/v1/helipad/retract`: Subtract late-invalidated landing zones from a committed sector fold state. Consecutive withdrawals against the same wave compose exactly like a single removal; retries are idempotent across restarts; withdrawals from pre-rollback waves are fenced into evidence-only records that leave the restored ranking untouched.
 
 Planned phase-2 extension points:
 

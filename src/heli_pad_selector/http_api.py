@@ -145,6 +145,7 @@ class HeliPadHttpRouter:
             "remaining_active_count": receipt.remaining_active_count,
             "new_state_digest": receipt.new_state_digest,
             "idempotent_replay": receipt.idempotent_replay,
+            "fenced": receipt.fenced,
         }
 
 
